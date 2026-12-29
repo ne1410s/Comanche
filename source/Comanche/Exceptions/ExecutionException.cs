@@ -9,6 +9,9 @@ using System;
 /// <summary>
 /// Represents errors that occur during execution.
 /// </summary>
+/// <param name="message">The error message.</param>
+/// <param name="innerException">The inner exception.</param>
+/// <param name="invocationStack">The invocation stack trace.</param>
 internal sealed class ExecutionException(string message, Exception innerException, string? invocationStack = null)
     : Exception(message, innerException)
 {

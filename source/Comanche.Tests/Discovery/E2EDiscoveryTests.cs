@@ -6,6 +6,7 @@ namespace Comanche.Tests.Discovery;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using Comanche.Tests.Console;
@@ -28,6 +29,28 @@ public class E2EDiscoveryTests
     }
 
     [Fact]
+    public void Go_NullArguments_UsesProcessArgumentsWithoutExecutable()
+    {
+        // Arrange
+        var actualConsole = new PlainWriter();
+        var expectedConsole = new PlainWriter();
+        var actualServices = new ServiceCollection();
+        var expectedServices = new ServiceCollection();
+        actualServices.AddSingleton<IConsole>(actualConsole);
+        expectedServices.AddSingleton<IConsole>(expectedConsole);
+        var assembly = typeof(E2EDiscoveryTests).Assembly;
+        var arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
+
+        // Act
+        var actual = Discover.Go(actualServices, null, assembly);
+        var expected = Discover.Go(expectedServices, arguments, assembly);
+
+        // Assert
+        actual.ShouldBe(expected);
+        actualConsole.Text().ShouldBe(expectedConsole.Text());
+    }
+
+    [Fact]
     public void Discovery_NoArgs_WritesExpectedError()
     {
         // Arrange
@@ -44,6 +67,7 @@ public class E2EDiscoveryTests
     [Theory]
     [InlineData("")]
     [InlineData("--help")]
+    [InlineData("/?")]
     public void Discovery_RootHelpOrEmptyCommand_WritesExpected(string command)
     {
         // Arrange
@@ -196,7 +220,6 @@ public class E2EDiscoveryTests
         // Assert
         plainWriter.Text(true).ShouldContain(expected);
     }
-
 
     [Fact]
     public void Discovery_AssemblyWithOddVersionDescription_ReadsBaseVersion()

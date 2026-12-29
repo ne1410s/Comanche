@@ -39,7 +39,7 @@ public class E2EDocumentedModule : E2EDiscoveryModule
         int myInt = 3,
         string? myStr = "hiya",
         DayOfWeek myDay = DayOfWeek.Friday,
-        TestStruct myStruct = new(),
+        TestStruct myStruct = default,
         int?[]? myArr = null)
     {
         await Task.CompletedTask;

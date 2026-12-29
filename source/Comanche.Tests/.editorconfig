@@ -1,0 +1,7 @@
+﻿[*.cs]
+
+dotnet_diagnostic.SA1135.severity = suggestion
+dotnet_diagnostic.SA1201.severity = suggestion
+dotnet_diagnostic.SA1304.severity = suggestion
+dotnet_diagnostic.SA1401.severity = suggestion
+dotnet_diagnostic.SA1402.severity = suggestion

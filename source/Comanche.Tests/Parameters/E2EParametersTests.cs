@@ -168,6 +168,21 @@ public class E2EParametersTests
     }
 
     [Fact]
+    public void Parameters_UnknownParameterWithValidInputs_WritesExpectedError()
+    {
+        // Arrange
+        const string command = "paramz optional-bool --force true --unknown";
+        const string expectedText = "--unknown: unrecognised";
+        var mockConsole = E2E.DefaultPalette.GetMockConsole();
+
+        // Act
+        E2E.Run(command, mockConsole.Object);
+
+        // Assert
+        mockConsole.Verify(m => m.Write(expectedText, true, E2E.DefaultPalette.Error, true));
+    }
+
+    [Fact]
     public void Parameters_MissingRequired_WritesExpectedError()
     {
         // Arrange
@@ -352,6 +367,20 @@ public class E2EParametersTests
 
         // Assert
         actual.ShouldBe(expected);
+    }
+
+    [Fact]
+    public void Parameters_NullableGuid_ParsedOk()
+    {
+        // Arrange
+        var guid = Guid.NewGuid();
+        var command = $"paramz reformat-nullable-guid --id {guid}";
+
+        // Act
+        var actual = E2E.Run(command);
+
+        // Assert
+        actual.ShouldBe(guid.ToString("P"));
     }
 
     [Fact]

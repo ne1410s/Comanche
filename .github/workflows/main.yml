@@ -1,0 +1,374 @@
+name: Build and release
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  PROJECT_PREFIX: Comanche
+
+jobs:
+  discover:
+    name: Discover and validate projects
+    runs-on: ubuntu-latest
+    outputs:
+      projects: ${{ steps.projects.outputs.projects }}
+      assemblies: ${{ steps.projects.outputs.assemblies }}
+      version: ${{ steps.projects.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Find library projects in the solution
+        id: projects
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$PROJECT_PREFIX" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo 'PROJECT_PREFIX must contain only letters, digits, underscores, or hyphens.' >&2
+            exit 1
+          fi
+          dotnet sln list > "$RUNNER_TEMP/solution-projects.txt"
+          projects=()
+          assemblies=()
+          declare -A project_names=() assembly_names=()
+          version=''
+          while IFS= read -r file; do
+            file=${file//$'\r'/}
+            file=${file//\\//}
+            name=${file##*/}
+            name=${name%.csproj}
+            [[ "$file" == *.csproj ]] || continue
+            [[ "$name" == "$PROJECT_PREFIX" || "$name" == "$PROJECT_PREFIX."* ]] || continue
+            [[ "$name" != *.Tests ]] || continue
+            [[ -f "$file" ]] || { echo "Missing project: $file" >&2; exit 1; }
+            if [[ -v 'project_names[$name]' ]]; then
+              echo "Duplicate project name: $name" >&2
+              exit 1
+            fi
+            project_names[$name]=1
+            current=$(dotnet msbuild "$file" -getProperty:VersionPrefix)
+            if [[ ! "$current" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Invalid VersionPrefix in $file: $current" >&2
+              exit 1
+            fi
+            if [[ -n "$version" && "$version" != "$current" ]]; then
+              echo "VersionPrefix mismatch in $file: $current (expected $version)." >&2
+              exit 1
+            fi
+            version=$current
+            assembly=$(dotnet msbuild "$file" -getProperty:AssemblyName)
+            [[ -n "$assembly" ]] || { echo "Missing AssemblyName in $file" >&2; exit 1; }
+            if [[ -v 'assembly_names[$assembly]' ]]; then
+              echo "Duplicate assembly name: $assembly" >&2
+              exit 1
+            fi
+            assembly_names[$assembly]=1
+            projects+=("source/$file")
+            assemblies+=("$assembly")
+          done < "$RUNNER_TEMP/solution-projects.txt"
+          if [[ ${#projects[@]} -eq 0 ]]; then
+            echo "No library projects found for $PROJECT_PREFIX." >&2
+            exit 1
+          fi
+          printf 'projects=%s\n' "$(printf '%s\n' "${projects[@]}" | jq -Rsc 'split("\n")[:-1]')" >> "$GITHUB_OUTPUT"
+          printf 'assemblies=%s\n' "$(printf '%s\n' "${assemblies[@]}" | jq -Rsc 'split("\n")[:-1]')" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          printf 'Library projects:\n%s\n' "${projects[@]}"
+
+  build:
+    name: Build and test (${{ matrix.os }})
+    needs: discover
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: source
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Configure GitHub Packages when needed
+        shell: bash
+        env:
+          PACKAGES_TOKEN: ${{ secrets.READ_REPO_PACKAGES }}
+          PACKAGES_OWNER: ${{ vars.PACKAGES_OWNER || github.repository_owner }}
+        run: |
+          if [[ -n "$PACKAGES_TOKEN" ]]; then
+            dotnet nuget add source "https://nuget.pkg.github.com/$PACKAGES_OWNER/index.json" --name github-packages --username "$PACKAGES_OWNER" --password "$PACKAGES_TOKEN" --store-password-in-clear-text
+          else
+            echo 'No GitHub Packages token configured; using existing package sources.'
+          fi
+      - name: Build
+        run: dotnet build -c Release --no-incremental /warnaserror
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        run: dotnet test -c Release --no-build --no-restore
+      - name: Restore reporting tools
+        if: runner.os == 'Linux'
+        run: dotnet tool restore
+      - name: Run tests with coverage
+        if: runner.os == 'Linux'
+        run: dotnet test -c Release --no-build --no-restore -- --coverlet --coverlet-output-format cobertura --coverlet-include "[$PROJECT_PREFIX]*" --coverlet-include "[$PROJECT_PREFIX.*]*" --coverlet-exclude '[*.Tests]*'
+      - name: Generate coverage report
+        if: runner.os == 'Linux'
+        run: dotnet reportgenerator "-targetdir:${{ github.workspace }}/coverage" '-reports:**/coverage.cobertura.*.xml' '-reporttypes:Html;JsonSummary;Cobertura'
+      - name: Send coverage to Coveralls
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        uses: coverallsapp/github-action@v2
+        with:
+          file: ${{ github.workspace }}/coverage/Cobertura.xml
+          format: cobertura
+      - name: Check coverage
+        id: coverage_check
+        if: runner.os == 'Linux'
+        env:
+          ASSEMBLIES: ${{ needs.discover.outputs.assemblies }}
+        run: |
+          python -c 'import json, os, sys; report = json.load(open("../coverage/Summary.json")); s = report["summary"]; pairs = [("lines", s["coveredlines"], s["coverablelines"]), ("branches", s["coveredbranches"], s["totalbranches"]), ("methods", s["coveredmethods"], s["totalmethods"])]; missing = set(json.loads(os.environ["ASSEMBLIES"])) - {a["name"] for a in report["coverage"]["assemblies"]}; print("\n".join(f"{name}: {covered}/{total}" for name, covered, total in pairs)); print(f"Assemblies missing from coverage: {sorted(missing)}"); sys.exit(not (not missing and s["coverablelines"] > 0 and s["totalmethods"] > 0 and all(covered == total for _, covered, total in pairs)))'
+      - name: Mutation testing
+        id: mutation
+        if: runner.os == 'Linux' && (success() || steps.coverage_check.outcome == 'failure')
+        run: dotnet stryker -O "${{ github.workspace }}/mutation" -r json -r html
+      - name: Send mutation report to Stryker Dashboard
+        if: always() && !cancelled() && steps.mutation.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          STRYKER_DASHBOARD_API_KEY: ${{ secrets.STRYKER_DASHBOARD_API_KEY }}
+          PROJECT: ${{ secrets.STRYKER_DASHBOARD_PROJECT }}
+        run: |
+          if [[ -z "$STRYKER_DASHBOARD_API_KEY" || -z "$PROJECT" ]]; then
+            echo 'Stryker Dashboard credentials not configured; skipping upload.'
+          else
+            curl --fail-with-body -X PUT "https://dashboard.stryker-mutator.io/api/reports/$PROJECT/main" \
+              -H 'Content-Type: application/json' \
+              -H "X-Api-Key: $STRYKER_DASHBOARD_API_KEY" \
+              --data-binary "@${{ github.workspace }}/mutation/reports/mutation-report.json"
+          fi
+      - name: Upload reports
+        if: runner.os == 'Linux' && always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports
+          path: |
+            coverage/
+            mutation/
+          if-no-files-found: warn
+
+  prerelease-tag:
+    name: Tag successful main build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [discover, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Create prerelease tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.discover.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}-pre.${GITHUB_RUN_NUMBER}"
+          existing=$(git ls-remote --refs origin "refs/tags/$tag")
+          if [[ -n "$existing" ]]; then
+            if [[ "${existing%%$'\t'*}" != "$(git rev-parse HEAD)" ]]; then
+              echo "Tag $tag already points to a different commit." >&2
+              exit 1
+            fi
+            echo "Tag $tag already exists at this commit."
+          else
+            git tag "$tag"
+            git push origin "refs/tags/$tag"
+          fi
+
+  publish:
+    name: Publish release to NuGet
+    if: github.event_name == 'release'
+    needs: [discover, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    concurrency:
+      group: nuget-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Configure GitHub Packages when needed
+        shell: bash
+        env:
+          PACKAGES_TOKEN: ${{ secrets.READ_REPO_PACKAGES }}
+          PACKAGES_OWNER: ${{ vars.PACKAGES_OWNER || github.repository_owner }}
+        run: |
+          if [[ -n "$PACKAGES_TOKEN" ]]; then
+            dotnet nuget add source "https://nuget.pkg.github.com/$PACKAGES_OWNER/index.json" --name github-packages --username "$PACKAGES_OWNER" --password "$PACKAGES_TOKEN" --store-password-in-clear-text
+          else
+            echo 'No GitHub Packages token configured; using existing package sources.'
+          fi
+      - name: Validate release
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          PROJECTS: ${{ needs.discover.outputs.projects }}
+          PROJECT_VERSION: ${{ needs.discover.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-pre\.[1-9][0-9]*)?$ ]]; then
+            echo "Release tag must be vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-pre.NUMBER." >&2
+            exit 1
+          fi
+          base="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+          suffix="${BASH_REMATCH[4]}"
+          if [[ ( -n "$suffix" && "$IS_PRERELEASE" != 'true' ) || ( -z "$suffix" && "$IS_PRERELEASE" != 'false' ) ]]; then
+            echo "GitHub prerelease status must match the tag suffix." >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "The release tag no longer points to the event commit." >&2
+            exit 1
+          fi
+          git fetch origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "The release commit must be in main's history." >&2
+            exit 1
+          fi
+          if [[ "$PROJECT_VERSION" != "$base" ]]; then
+            echo "Release tag version $base does not match project VersionPrefix $PROJECT_VERSION." >&2
+            exit 1
+          fi
+          if [[ -z "$suffix" ]]; then
+            if ! git diff --quiet "$GITHUB_SHA" origin/main -- source; then
+              echo 'Source has changed since the release commit; resolve the version before publishing.' >&2
+              exit 1
+            fi
+            while IFS= read -r file; do
+              count=$({ grep -Fo "<VersionPrefix>$base</VersionPrefix>" "$file" || true; } | wc -l)
+              if [[ "$count" -ne 1 ]]; then
+                echo "Expected exactly one explicit VersionPrefix $base in $file." >&2
+                exit 1
+              fi
+            done < <(jq -r '.[]' <<< "$PROJECTS")
+          fi
+          echo "package=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+      - name: Pack tagged projects
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.package }}
+          PROJECTS: ${{ needs.discover.outputs.projects }}
+        run: |
+          set -euo pipefail
+          declare -A package_names=()
+          while IFS= read -r project; do
+            name=${project##*/}
+            name=${name%.csproj}
+            output="$RUNNER_TEMP/nuget/$name"
+            dotnet pack "$project" -c Release -o "$output" -p:Version="$VERSION"
+            shopt -s nullglob
+            packages=("$output/"*.nupkg)
+            if [[ ${#packages[@]} -ne 1 ]]; then
+              echo "Expected one NuGet package for $project, found ${#packages[@]}." >&2
+              exit 1
+            fi
+            package_name=${packages[0]##*/}
+            package_name=${package_name,,}
+            if [[ -v 'package_names[$package_name]' ]]; then
+              echo "Duplicate NuGet package: $package_name" >&2
+              exit 1
+            fi
+            package_names[$package_name]=1
+          done < <(jq -r '.[]' <<< "$PROJECTS")
+      - name: Validate NuGet account
+        shell: bash
+        env:
+          NUGET_USER: ${{ vars.NUGET_USER }}
+        run: |
+          if [[ -z "$NUGET_USER" ]]; then
+            echo 'Set the NUGET_USER repository variable to the nuget.org username that owns the trusted publishing policy.' >&2
+            exit 1
+          fi
+      - name: Log in to nuget.org with trusted publishing
+        uses: NuGet/login@v1
+        id: nuget-login
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Publish to nuget.org
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+          PROJECTS: ${{ needs.discover.outputs.projects }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r project; do
+            name=${project##*/}
+            name=${name%.csproj}
+            shopt -s nullglob
+            packages=("$RUNNER_TEMP/nuget/$name/"*.nupkg)
+            if [[ ${#packages[@]} -ne 1 ]]; then
+              echo "Expected one NuGet package for $project, found ${#packages[@]}." >&2
+              exit 1
+            fi
+            dotnet nuget push "${packages[0]}" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+          done < <(jq -r '.[]' <<< "$PROJECTS")
+      - name: Increment patch on main after a stable release
+        if: ${{ !github.event.release.prerelease }}
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.base }}
+          PROJECTS: ${{ needs.discover.outputs.projects }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if ! git diff --quiet "$GITHUB_SHA" origin/main -- source; then
+            echo 'NuGet publish succeeded, but source changed on main; update versions manually.' >&2
+            exit 1
+          fi
+          git switch -C main origin/main
+          IFS=. read -r major minor patch <<< "$RELEASE_VERSION"
+          next="$major.$minor.$((patch + 1))"
+          version_pattern=${RELEASE_VERSION//./\\.}
+          while IFS= read -r file; do
+            count=$({ grep -Fo "<VersionPrefix>$RELEASE_VERSION</VersionPrefix>" "$file" || true; } | wc -l)
+            if [[ "$count" -ne 1 ]]; then
+              echo "NuGet publish succeeded, but $file cannot be updated; update versions manually." >&2
+              exit 1
+            fi
+            sed -i "s|<VersionPrefix>$version_pattern</VersionPrefix>|<VersionPrefix>$next</VersionPrefix>|" "$file"
+            git add -- "$file"
+          done < <(jq -r '.[]' <<< "$PROJECTS")
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Published v$RELEASE_VERSION: increment patch [skip ci]"
+          git push origin HEAD:refs/heads/main

@@ -44,6 +44,9 @@ public class E2EParametersModule : IModule
     public static string ReformatGuid([Alias(null!)] Guid id)
         => id.ToString("P");
 
+    public static string ReformatNullableGuid(Guid? id)
+        => id?.ToString("P") ?? "null";
+
     public static string Nullables(short? num, string? str)
         => $"{str}={num}";
 }

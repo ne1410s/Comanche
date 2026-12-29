@@ -205,7 +205,7 @@ internal static class ParsingExtensions
         value = null;
         var nullableType = Nullable.GetUnderlyingType(targetType);
         if (targetType.IsPrimitive || targetType == typeof(string)
-            || nullableType?.IsPrimitive == true || nullableType == typeof(string))
+            || (nullableType != null && nullableType.IsPrimitive))
         {
             try
             {
