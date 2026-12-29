@@ -10,6 +10,7 @@ using System.Collections.Generic;
 /// <summary>
 /// Represents errors that occur during the building of parameters.
 /// </summary>
+/// <param name="errors">The errors that occurred during building.</param>
 internal sealed class ParamBuilderException(IReadOnlyDictionary<string, string> errors) : Exception
 {
     /// <summary>
